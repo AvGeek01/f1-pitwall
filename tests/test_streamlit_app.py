@@ -4,7 +4,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
+from pandas.testing import assert_frame_equal
 
+from src.app import streamlit_app as dashboard
 from src.app.streamlit_app import (
     _predict_pit_state,
     build_remaining_scenarios,
@@ -99,3 +102,81 @@ def test_missing_joblib_model_returns_visible_status(tmp_path: Path) -> None:
     assert model is None
     assert error is not None
     assert "not found" in error
+
+
+def test_race_state_features_persist_exact_rows_and_invalidate_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persist exact real-data features and rebuild when source fingerprints change."""
+    real_laps = pd.read_parquet("data/processed/laps_clean.parquet")
+    australian_laps = real_laps.loc[
+        real_laps["season"].eq(2023)
+        & real_laps["race"].eq("Australian Grand Prix")
+    ]
+    drivers = sorted(australian_laps["driver"].dropna().unique())[:2]
+    laps = (
+        australian_laps.loc[australian_laps["driver"].isin(drivers)]
+        .groupby("driver", sort=False)
+        .head(2)
+        .copy()
+    )
+    pit_loss = pd.read_parquet("data/processed/pit_loss.parquet")
+    expected = dashboard.build_features(laps, pit_loss)
+
+    laps_path = tmp_path / "laps.parquet"
+    pit_loss_path = tmp_path / "pit_loss.parquet"
+    features_path = tmp_path / "race_state_features.parquet"
+    laps.to_parquet(laps_path, index=False)
+    pit_loss.to_parquet(pit_loss_path, index=False)
+    laps_digest = dashboard._file_sha256(laps_path)
+    pit_loss_digest = dashboard._file_sha256(pit_loss_path)
+
+    original_builder = dashboard.build_features
+    build_calls = 0
+
+    def count_builds(
+        source_laps: pd.DataFrame,
+        source_pit_loss: pd.DataFrame,
+    ) -> pd.DataFrame:
+        nonlocal build_calls
+        build_calls += 1
+        return original_builder(source_laps, source_pit_loss)
+
+    monkeypatch.setattr(dashboard, "build_features", count_builds)
+    prepared = dashboard.load_model_features(
+        str(laps_path),
+        str(pit_loss_path),
+        str(features_path),
+        laps_digest,
+        pit_loss_digest,
+        "feature-code-v1",
+    )
+    assert_frame_equal(prepared, expected, check_exact=True)
+    assert_frame_equal(
+        pd.read_parquet(features_path),
+        expected,
+        check_exact=True,
+    )
+    assert len(prepared) == len(laps)
+
+    dashboard.load_model_features(
+        str(laps_path),
+        str(pit_loss_path),
+        str(features_path),
+        laps_digest,
+        pit_loss_digest,
+        "feature-code-v1",
+    )
+    assert build_calls == 1
+
+    changed_source = dashboard.load_model_features(
+        str(laps_path),
+        str(pit_loss_path),
+        str(features_path),
+        laps_digest,
+        f"{pit_loss_digest}-updated",
+        "feature-code-v1",
+    )
+    assert_frame_equal(changed_source, expected, check_exact=True)
+    assert build_calls == 2

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TypeAlias
@@ -13,10 +17,12 @@ import pandas as pd
 import streamlit as st
 from xgboost.core import XGBoostError
 
+from src.data import schema as data_schema
 from src.data.schema import (
     MAX_PLAUSIBLE_LAP_DURATION_S,
     normalize_pit_loss_schema,
 )
+from src.features import build as feature_builder
 from src.features.build import build_features
 from src.models.degradation import (
     DEFAULT_COMPOUNDS,
@@ -35,10 +41,12 @@ LAPS_PATH = PROCESSED_DIRECTORY / "laps_clean.parquet"
 SYNTHETIC_LAPS_PATH = PROCESSED_DIRECTORY / "synthetic_laps_clean.parquet"
 PIT_LOSS_PATH = PROCESSED_DIRECTORY / "pit_loss.parquet"
 SYNTHETIC_PIT_LOSS_PATH = PROCESSED_DIRECTORY / "synthetic_pit_loss.parquet"
+FEATURES_PATH = PROCESSED_DIRECTORY / "race_state_features.parquet"
 CLASSIFIER_PATH = MODEL_DIRECTORY / "pit_lap_classifier.joblib"
 REGRESSOR_PATH = MODEL_DIRECTORY / "pit_lap_regressor.joblib"
 N_SIMULATIONS = 1000
 RANDOM_SEED = 42
+FEATURE_MANIFEST_VERSION = 1
 
 MODEL_FEATURE_COLUMNS = (
     "lap_number",
@@ -72,32 +80,126 @@ DegradationFunction: TypeAlias = Callable[[str, float, str], float]
 
 
 @st.cache_data(show_spinner=False)
-def load_parquet(path: str) -> pd.DataFrame:
+def _cached_file_sha256(path: str, size: int, modified_ns: int) -> str:
+    """Hash a file once per path and filesystem signature."""
+    del size, modified_ns
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_sha256(path: str | Path) -> str:
+    """Return a cached content digest, refreshing it when file metadata changes."""
+    file_path = Path(path)
+    stat = file_path.stat()
+    return _cached_file_sha256(
+        str(file_path.resolve()),
+        stat.st_size,
+        stat.st_mtime_ns,
+    )
+
+
+def _file_stat_signature(path: str | Path) -> tuple[int, int]:
+    """Return lightweight metadata for cache invalidation of binary models."""
+    stat = Path(path).stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _feature_build_signature() -> str:
+    """Fingerprint code that defines dashboard feature calculations."""
+    code_digests = (
+        _file_sha256(Path(feature_builder.__file__)),
+        _file_sha256(Path(data_schema.__file__)),
+    )
+    return hashlib.sha256(":".join(code_digests).encode("ascii")).hexdigest()
+
+
+@st.cache_data(show_spinner=False)
+def load_parquet(path: str, content_digest: str) -> pd.DataFrame:
     """Load a parquet file and cache its DataFrame for the Streamlit session."""
     parquet_path = Path(path)
     if not parquet_path.is_file():
         raise FileNotFoundError(f"Parquet data file not found: {parquet_path}")
+    del content_digest
     return pd.read_parquet(parquet_path)
 
 
-@st.cache_data(show_spinner="Building race state features...")
-def load_model_features(laps: pd.DataFrame, pit_loss: pd.DataFrame) -> pd.DataFrame:
-    """Build and cache the leakage-safe model features used by the dashboard."""
-    return build_features(laps, pit_loss)
+@st.cache_data(show_spinner="Preparing race state features...")
+def load_model_features(
+    laps_path: str,
+    pit_loss_path: str,
+    features_path: str,
+    laps_digest: str,
+    pit_loss_digest: str,
+    feature_build_signature: str,
+) -> pd.DataFrame:
+    """Load persistent race-state features or build them when inputs changed."""
+    feature_path = Path(features_path)
+    manifest_path = feature_path.with_suffix(".json")
+    expected_manifest = {
+        "format_version": FEATURE_MANIFEST_VERSION,
+        "laps_sha256": laps_digest,
+        "pit_loss_sha256": pit_loss_digest,
+        "feature_build_signature": feature_build_signature,
+    }
+
+    if feature_path.is_file() and manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            manifest = None
+        if manifest == expected_manifest:
+            return pd.read_parquet(feature_path)
+
+    laps = load_parquet(laps_path, laps_digest)
+    pit_loss = load_parquet(pit_loss_path, pit_loss_digest)
+    features = build_features(laps, pit_loss)
+
+    feature_path.parent.mkdir(parents=True, exist_ok=True)
+    file_descriptor, temporary_name = tempfile.mkstemp(
+        dir=feature_path.parent,
+        prefix=f".{feature_path.stem}.",
+        suffix=".parquet",
+    )
+    os.close(file_descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        features.to_parquet(temporary_path, index=False)
+        os.replace(temporary_path, feature_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+    manifest_path.write_text(
+        json.dumps(expected_manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return features
 
 
 @st.cache_data(show_spinner="Fitting degradation curves...")
-def fit_dashboard_degradation(laps: pd.DataFrame) -> DegradationModel:
+def fit_dashboard_degradation(
+    laps_path: str,
+    laps_digest: str,
+    degradation_code_digest: str,
+) -> DegradationModel:
     """Fit and cache per-circuit tyre degradation curves for available data."""
+    del degradation_code_digest
+    laps = load_parquet(laps_path, laps_digest)
     return fit_degradation(laps, per_circuit=True, n_bootstrap=300, seed=42)
 
 
 @st.cache_resource(show_spinner=False)
-def load_joblib_model(path: str) -> tuple[object | None, str | None]:
+def load_joblib_model(
+    path: str,
+    file_signature: tuple[int, int] | None = None,
+) -> tuple[object | None, str | None]:
     """Load one joblib model, returning a visible status for unavailable files."""
     model_path = Path(path)
     if not model_path.is_file():
         return None, f"Model file not found: {model_path}"
+    del file_signature
     try:
         return joblib.load(model_path), None
     except (
@@ -291,20 +393,23 @@ def _make_strategy_figure(summary: pd.DataFrame) -> plt.Figure:
     return figure
 
 
+@st.cache_data(show_spinner=False)
 def _simulate_scenarios(
     scenarios: Mapping[str, DashboardScenario],
     circuit: str,
     remaining_laps: int,
     base_pace_s: float,
     pit_loss: pd.DataFrame,
-    degradation_model: DegradationModel | None,
+    _degradation_model: DegradationModel | None,
+    degradation_signature: str,
     n_sims: int = N_SIMULATIONS,
 ) -> pd.DataFrame:
     """Simulate each remaining-race scenario and return percentile summaries."""
+    del degradation_signature
     if not scenarios:
         return pd.DataFrame(columns=("mean", "P10", "P90"))
 
-    degradation_fn = _dashboard_degradation_function(degradation_model)
+    degradation_fn = _dashboard_degradation_function(_degradation_model)
     distributions = {
         name: simulate_race(
             strategy=strategy,
@@ -348,16 +453,47 @@ def main() -> None:
         st.warning("Using synthetic circuit pit-loss estimates.")
 
     try:
-        laps = load_parquet(str(laps_path))
-        pit_loss = normalize_pit_loss_schema(load_parquet(str(pit_loss_path)))
-        features = load_model_features(laps, pit_loss)
+        laps_digest = _file_sha256(laps_path)
+        pit_loss_digest = _file_sha256(pit_loss_path)
+        feature_build_signature = _feature_build_signature()
+        degradation_code_digest = _file_sha256(
+            Path(__file__).resolve().parents[1] / "models" / "degradation.py"
+        )
+        simulation_code_digest = ":".join(
+            (
+                _file_sha256(Path(__file__)),
+                _file_sha256(PROJECT_ROOT / "src" / "sim" / "montecarlo.py"),
+            )
+        )
+        laps = load_parquet(str(laps_path), laps_digest)
+        pit_loss = normalize_pit_loss_schema(
+            load_parquet(str(pit_loss_path), pit_loss_digest)
+        )
+        features = load_model_features(
+            str(laps_path),
+            str(pit_loss_path),
+            str(FEATURES_PATH),
+            laps_digest,
+            pit_loss_digest,
+            feature_build_signature,
+        )
     except (FileNotFoundError, ValueError, KeyError) as error:
         st.error(f"Could not prepare race data: {error}")
         st.stop()
 
     model_status: dict[str, tuple[object | None, str | None]] = {
-        "pit classifier": load_joblib_model(str(CLASSIFIER_PATH)),
-        "laps-to-pit regressor": load_joblib_model(str(REGRESSOR_PATH)),
+        "pit classifier": load_joblib_model(
+            str(CLASSIFIER_PATH),
+            _file_stat_signature(CLASSIFIER_PATH)
+            if CLASSIFIER_PATH.is_file()
+            else None,
+        ),
+        "laps-to-pit regressor": load_joblib_model(
+            str(REGRESSOR_PATH),
+            _file_stat_signature(REGRESSOR_PATH)
+            if REGRESSOR_PATH.is_file()
+            else None,
+        ),
     }
     for label, (_, error) in model_status.items():
         if error is not None:
@@ -461,7 +597,11 @@ def main() -> None:
 
     degradation_model: DegradationModel | None = None
     try:
-        degradation_model = fit_dashboard_degradation(laps)
+        degradation_model = fit_dashboard_degradation(
+            str(laps_path),
+            laps_digest,
+            degradation_code_digest,
+        )
         available_compounds = tuple(
             compound
             for compound in DEFAULT_COMPOUNDS
@@ -481,6 +621,10 @@ def main() -> None:
     except (ValueError, KeyError) as error:
         st.warning(f"Degradation curves unavailable: {error}")
 
+    simulation_signature = (
+        f"{laps_digest}:{degradation_code_digest}:{simulation_code_digest}:"
+        f"300:42:{degradation_model is not None}"
+    )
     maximum_lap = int(race_laps["lap_number"].max())
     remaining_laps = maximum_lap - int(lap_number)
     if remaining_laps <= 0:
@@ -567,6 +711,7 @@ def main() -> None:
             base_pace_s,
             pit_loss,
             degradation_model,
+            simulation_signature,
         )
         strategy_figure = _make_strategy_figure(summary)
         st.pyplot(strategy_figure, clear_figure=True)
@@ -589,6 +734,7 @@ def main() -> None:
                     base_pace_s,
                     pit_loss,
                     degradation_model,
+                    simulation_signature,
                 )
                 st.subheader("Pit-now re-simulation")
                 pit_now_figure = _make_strategy_figure(pit_now_summary)

@@ -220,6 +220,11 @@ After the processed data and required model artifacts are available:
 python -m streamlit run src/app/streamlit_app.py
 ```
 
+The dashboard stores its prepared race-state features in
+`data/processed/race_state_features.parquet`. It rebuilds this file when the
+processed lap or pit-loss data, or the feature-building code, changes; otherwise
+it loads the existing Parquet file.
+
 ### Run tests
 
 ```powershell
