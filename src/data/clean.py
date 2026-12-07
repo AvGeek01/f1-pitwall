@@ -740,6 +740,7 @@ def clean_laps(
             ["session_key", "driver_number"]
         )["is_inlap"]
         .shift(1)
+        .astype("boolean")
         .fillna(False)
         .astype(bool)
     )

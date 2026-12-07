@@ -158,6 +158,27 @@ def test_clean_laps_keeps_missing_duration_and_driver_lap_row() -> None:
     assert pd.isna(cleaned.loc[1, "fuel_corrected_time_s"])
 
 
+def test_clean_laps_propagates_pit_flag_to_following_lap_as_boolean() -> None:
+    """Missing previous-lap flags become False while pit stops mark outlaps."""
+    raw = {
+        "laps": make_raw_laps([90.0, 90.0, 90.0], [0.0, 90.0, 180.0]),
+        "pit": pd.DataFrame(
+            {
+                "session_key": [100],
+                "driver_number": [1],
+                "lap_number": [2],
+            }
+        ),
+    }
+
+    cleaned = clean_laps(raw)
+
+    assert cleaned["is_inlap"].tolist() == [False, True, False]
+    assert cleaned["is_outlap"].tolist() == [True, False, True]
+    assert cleaned["is_inlap"].dtype == bool
+    assert cleaned["is_outlap"].dtype == bool
+
+
 def test_estimate_pit_loss_calculates_correct_value():
     """A 100-second in-lap and out-lap against 90-second pace means 20 seconds."""
     laps = make_test_laps()
