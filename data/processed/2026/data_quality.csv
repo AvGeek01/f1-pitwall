@@ -1,0 +1,22 @@
+metric,value
+raw_race_lap_records,26907
+cleaned_lap_rows,26907
+cleaned_unique_races,23
+cleaned_unique_drivers,25
+missing_lap_time_rows,92
+raw_lap_duration_missing_or_non_numeric,100
+raw_lap_duration_outside_30_300_seconds,79
+missing_race_or_driver_identifiers,0
+duplicate_driver_lap_rows,0
+missing_driver_name_or_acronym,0
+missing_team,0
+missing_tyre_compound,85
+missing_tyre_age,85
+negative_tyre_age,0
+inlap_flag_rows,939
+pit_endpoint_records,940
+stint_endpoint_records,1445
+weather_endpoint_records,3826
+race_control_endpoint_records,4172
+distinct_compounds,5
+compound_values,"HARD, INTERMEDIATE, MEDIUM, SOFT, UNKNOWN"
